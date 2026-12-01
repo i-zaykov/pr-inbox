@@ -7,7 +7,8 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23232136'/%3E%3Crect x='12' y='15' width='40' height='7' rx='3.5' fill='%239ccfd8'/%3E%3Crect x='12' y='28' width='30' height='7' rx='3.5' fill='%23f6c177'/%3E%3Crect x='12' y='41' width='22' height='7' rx='3.5' fill='%23ea9a97'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Figtree:wght@400;500;600;700&family=Bricolage+Grotesque:wght@500;600;700&display=swap">
+<script>try { if (localStorage.getItem('pr-inbox:theme') === 'green') document.documentElement.dataset.theme = 'green' } catch {}</script>
 <style>
 /* Rosé Pine Moon, matching the Zed and Ghostty theme: one dark theme. Every color is a token here, and the
    status hues are shared by lane dots, tags and runs. Palette: https://rosepinetheme.com/palette */
@@ -40,10 +41,46 @@
   --mute: #6e6a86;        /* muted */
   --stale: #56526e;       /* highlight high */
   --deep: #191724;
+  --logo: var(--primary);
+  --logo-ink: #232136;
   --font: 'Geist', system-ui, sans-serif;
   --display: 'Geist', system-ui, sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   --shadow: 0 18px 48px color-mix(in srgb, var(--deep) 70%, transparent);
+}
+/* Deep green, the earlier theme. The logo button or T switches between the two, and the choice is remembered. */
+:root[data-theme="green"] {
+  --bg: oklch(0.22 0.04 155);
+  --panel: oklch(0.26 0.035 155);
+  --raise: oklch(0.28 0.038 155);
+  --raise-hover: oklch(0.32 0.038 155);
+  --line: oklch(0.33 0.03 155);
+  --line-strong: oklch(0.36 0.035 155);
+  --text: oklch(0.96 0.01 155);
+  --bright: #fff;
+  --sub: oklch(0.78 0.02 155);
+  --dim: oklch(0.66 0.02 155);
+  --link: oklch(0.86 0.06 155);
+  --primary: oklch(0.94 0.04 155);
+  --primary-ink: oklch(0.17 0.025 155);
+  --ok: oklch(0.78 0.15 148);
+  --ok-ink: oklch(0.84 0.14 148);
+  --warn: oklch(0.82 0.12 75);
+  --warn-ink: oklch(0.86 0.12 75);
+  --bad: oklch(0.72 0.17 25);
+  --bad-ink: oklch(0.82 0.14 25);
+  --info: oklch(0.75 0.11 260);
+  --info-ink: oklch(0.84 0.09 260);
+  --approval: oklch(0.74 0.08 200);
+  --reviewed: oklch(0.62 0.06 260);
+  --mute: oklch(0.55 0.02 155);
+  --stale: oklch(0.45 0.02 155);
+  --deep: oklch(0.12 0.03 155);
+  --logo: #fff;
+  --logo-ink: #111;
+  --font: 'Figtree', system-ui, sans-serif;
+  --display: 'Bricolage Grotesque', 'Figtree', sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 13px; line-height: 1.4; }
@@ -121,7 +158,7 @@ button.state:hover { color: var(--bright); }
 /* header */
 .top { position: sticky; top: 0; z-index: 10; background: var(--bg); border-bottom: 1px solid var(--line); }
 .top-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; min-height: 60px; padding-block: 10px; }
-.logo { width: 32px; height: 32px; border-radius: 8px; background: var(--primary); display: flex; align-items: center; justify-content: center; flex: none; }
+.logo { width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: var(--logo); color: var(--logo-ink); display: flex; align-items: center; justify-content: center; flex: none; }
 .top h1 { font-size: 20px; }
 .updated { display: inline-flex; align-items: center; gap: 8px; }
 /* The pills wrap in their own column, so the view switches keep one spot whatever the filter shows.
@@ -472,7 +509,7 @@ h1, h2, .detail-title, .hero-line { text-wrap: balance; }
 <body>
 <header class="top">
   <div class="wrap top-row">
-    <div class="logo" aria-hidden="true"><svg viewBox="0 0 637.62 640.32" width="18" height="18"><path fill="#232136" d="M259.12,400.64l-79.78,79.78V267.67c0-17.73,6.75-33.33,17.73-44.32l62.05-62.05V400.64z"/><path fill="#232136" d="M458.54,320.86H338.9l-79.78,79.78h93.04c15.35-0.09,33.43-6.9,44.32-17.73L458.54,320.86z"/></svg></div>
+    <button class="logo" id="theme-btn" type="button" title="Switch theme: Rosé Pine Moon or deep green (T)" aria-label="Switch theme"><svg viewBox="0 0 637.62 640.32" width="18" height="18"><path fill="currentColor" d="M259.12,400.64l-79.78,79.78V267.67c0-17.73,6.75-33.33,17.73-44.32l62.05-62.05V400.64z"/><path fill="currentColor" d="M458.54,320.86H338.9l-79.78,79.78h93.04c15.35-0.09,33.43-6.9,44.32-17.73L458.54,320.86z"/></svg></button>
     <h1>PR inbox</h1>
     <span class="sub" id="who"></span>
     <div class="grow"></div>
@@ -604,6 +641,14 @@ const resumes = r => r.kind === 'ask' || r.kind === 'task'
 // Per-viewer preferences; storage can be missing (private window) and the page works without it.
 const recall = key => { try { return localStorage.getItem(`pr-inbox:${key}`) } catch { return null } }
 const remember = (key, value) => { try { localStorage.setItem(`pr-inbox:${key}`, value) } catch {} }
+// Rosé Pine Moon by default; deep green stays one click away. The head script applies the saved choice before paint.
+const toggleTheme = () => {
+  const green = document.documentElement.dataset.theme !== 'green'
+  if (green) document.documentElement.dataset.theme = 'green'
+  else delete document.documentElement.dataset.theme
+  remember('theme', green ? 'green' : 'rose-pine')
+}
+document.getElementById('theme-btn').addEventListener('click', toggleTheme)
 
 const S = {
   inApp: new URLSearchParams(location.search).has('app'),
@@ -1877,7 +1922,7 @@ function shipSet(d) {
 // The cheat sheet `?` opens. Keep it in step with the keydown handler at the bottom.
 const KEYS = [
   ['j ↓', 'Next PR'], ['k ↑', 'Previous PR'], ['o', 'Open the selected PR on GitHub'], ['Esc', 'Close the panel, search or dialog'],
-  ['/', 'Search'], ['n', 'Toggle Needs me'], ['g', 'Group by repo or lane'], ['r', 'Refresh PRs'], ['⌘ R', 'Reload the app'],
+  ['/', 'Search'], ['n', 'Toggle Needs me'], ['g', 'Group by repo or lane'], ['t', 'Switch theme'], ['r', 'Refresh PRs'], ['⌘ R', 'Reload the app'],
   ['x', 'Tick or untick the open PR'], ['⇧ j', 'Tick it and move to the next PR (⇧ k or ⇧ ↑ for the previous)'],
   ['⌘ ↵', 'Merge & release the ticked PRs at once. With none ticked, opens it for the open PR; ⌘ ↵ again confirms. In a text box it sends the draft'],
   ['⌘ ⇧ P', 'Find any PR by title, number, repo, branch, author or label, or paste a PR link'],
@@ -2597,6 +2642,7 @@ document.addEventListener('keydown', ev => {
   if (t.matches('input, textarea') || S.dialog || ev.metaKey || ev.ctrlKey || ev.altKey) return
   if (ev.key === 'r') loadPrs()
   if (ev.key === 'g') setGroup(S.group === 'repo' ? 'lane' : 'repo')
+  if (ev.key === 't') toggleTheme()
   if (ev.key === '/') { ev.preventDefault(); $('#search').focus() }
   if (ev.shiftKey && ['J', 'K', 'ArrowDown', 'ArrowUp'].includes(ev.key)) {
     ev.preventDefault()
