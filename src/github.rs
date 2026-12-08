@@ -272,7 +272,7 @@ fn queries() -> [(&'static str, String, Option<&'static str>); 4] {
     ]
 }
 
-const FAILED: [&str; 6] = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR", "CANCELLED"];
+pub(crate) const FAILED: [&str; 6] = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR", "CANCELLED"];
 
 fn text(v: &Value, ptr: &str) -> String {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or("").to_string()
@@ -340,9 +340,10 @@ fn latest_checks(contexts: &[Value]) -> Vec<Latest<'_>> {
     checks
 }
 
-/// Each check in `contexts` (CheckRun and StatusContext nodes) by name, read the way a PR's checks are.
-pub(crate) fn check_states(contexts: &[Value]) -> Vec<(String, Ci)> {
-    latest_checks(contexts).into_iter().map(|c| (c.name.to_string(), c.ci)).collect()
+/// Each check in `contexts` (CheckRun and StatusContext nodes) by name, read the way a PR's checks are, and
+/// whether its newest run was cancelled.
+pub(crate) fn check_states(contexts: &[Value]) -> Vec<(String, Ci, bool)> {
+    latest_checks(contexts).into_iter().map(|c| (c.name.to_string(), c.ci, c.cancelled)).collect()
 }
 
 /// Adapts one GraphQL PullRequest node to the `Pr` contract.

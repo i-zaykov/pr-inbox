@@ -4,12 +4,12 @@
 // has no release step, so Merge & release only merges there. Either way a release first waits for the
 // default branch's checks on that commit and releases nothing when one fails.
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::github::{check_states, is_full_sha, safe_ref, Ci};
+use crate::github::{check_states, is_full_sha, safe_ref, Ci, FAILED};
 use crate::util::{first_line, now_ms, parse_iso, sh, Output};
 
 /// How long a repo's plan is reused before GitHub is asked again; a release drops it at once.
@@ -130,8 +130,7 @@ async fn run_release(repo: &str, note: &(dyn Fn(String) + Sync)) -> Result<Relea
         Method::None => return Err(format!("{name} has no releases yet. Create the first one on GitHub.")),
     };
     let deadline = Instant::now() + CHECKS_WAIT;
-    let mut sha = head(repo, &p.branch).await?;
-    wait_for_checks(repo, &p.branch, &sha, deadline, note).await?;
+    let mut sha = wait_for_checks(repo, &p.branch, head(repo, &p.branch).await?, deadline, note).await?;
     let t = Duration::from_secs(120);
     let Some(tag) = tag else {
         // `gh workflow run` takes a branch, not a commit, so the workflow releases whatever the branch holds when
@@ -141,8 +140,7 @@ async fn run_release(repo: &str, note: &(dyn Fn(String) + Sync)) -> Result<Relea
             if now == sha {
                 break;
             }
-            sha = now;
-            wait_for_checks(repo, &p.branch, &sha, deadline, note).await?;
+            sha = wait_for_checks(repo, &p.branch, now, deadline, note).await?;
         }
         let out = sh("gh", &["workflow", "run", "release.yml", "-R", repo, "--ref", &p.branch], t).await;
         if out.code != 0 {
@@ -150,7 +148,8 @@ async fn run_release(repo: &str, note: &(dyn Fn(String) + Sync)) -> Result<Relea
         }
         return Ok(Released { message: format!("Started {name}'s release workflow"), link: Some(format!("https://github.com/{repo}/actions/workflows/release.yml")) });
     };
-    // The checked commit, not the branch: a merge that landed during the wait stays out of this release.
+    // The checked commit, not the branch: a merge that landed during the wait stays out of this release unless it
+    // cancelled one of this commit's checks, and then the wait moved on to it.
     let out = sh("gh", &["release", "create", &tag, "-R", repo, "--target", &sha, "--title", &tag, "--generate-notes"], t).await;
     if out.code != 0 {
         return Err(first_line(&out.stderr));
@@ -171,7 +170,7 @@ const COMMIT_CHECKS: &str = r#"query($owner: String!, $name: String!, $oid: GitO
     committedDate
     status { contexts { context state description targetUrl createdAt } }
     checkSuites(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
-      status app { name } workflowRun { event workflow { name } }
+      status conclusion updatedAt app { name } workflowRun { event workflow { name } }
       checkRuns(first: 100) { nodes { __typename name status conclusion detailsUrl startedAt completedAt } }
     } }
   } } }
@@ -180,8 +179,8 @@ const COMMIT_CHECKS: &str = r#"query($owner: String!, $name: String!, $oid: GitO
 /// What a commit's checks say at one look.
 #[derive(Debug)]
 struct Look {
-    /// Each check by name, its newest run only.
-    checks: Vec<(String, Ci)>,
+    /// Each check by name, its newest run only, and whether that run was cancelled.
+    checks: Vec<(String, Ci, bool)>,
     /// Workflows and apps not finished yet. A job that waits on another job has no check until it starts, so
     /// a workflow whose checks all finished may still add one.
     unfinished: Vec<String>,
@@ -200,18 +199,24 @@ fn look_at(pages: &[Value], now: u64) -> Result<Look, String> {
         contexts.extend(commit.pointer("/status/contexts").and_then(Value::as_array).into_iter().flatten().cloned());
         for suite in commit.pointer("/checkSuites/nodes").and_then(Value::as_array).into_iter().flatten() {
             let workflow = &suite["workflowRun"];
-            // Scheduled and hand-started workflows attach to whichever commit heads the branch when they run.
-            // They watch a deployment rather than test this commit, and a red watchdog must not hold a release.
-            if matches!(workflow["event"].as_str(), Some("schedule" | "workflow_dispatch")) {
+            // Only a push tests this commit. Scheduled, hand-started and workflow_run runs attach to whichever
+            // commit heads the branch when they start, so a watchdog or another PR's bot must not decide a release.
+            if workflow.is_object() && workflow["event"].as_str() != Some("push") {
                 continue;
             }
             let runs = suite.pointer("/checkRuns/nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+            let name = workflow.pointer("/workflow/name").or(suite.pointer("/app/name")).and_then(Value::as_str).unwrap_or("a check suite");
             // Every app allowed to post checks gets a queued suite on each push, and most never post one. A
             // workflow run always does.
             let will_run = !runs.is_empty() || workflow.is_object();
             if will_run && matches!(suite["status"].as_str(), Some("QUEUED" | "IN_PROGRESS" | "PENDING" | "REQUESTED")) {
-                let name = workflow.pointer("/workflow/name").or(suite.pointer("/app/name")).and_then(Value::as_str).unwrap_or("a check suite");
                 unfinished.push(name.to_string());
+            }
+            // A workflow that fails before any job starts (a broken workflow file, a blocked action) leaves a red
+            // suite with no checks, and only the suite says so.
+            let conclusion = suite["conclusion"].as_str().unwrap_or("");
+            if runs.is_empty() && workflow.is_object() && suite["status"] == "COMPLETED" && FAILED.contains(&conclusion) {
+                contexts.push(json!({ "__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion, "completedAt": suite["updatedAt"] }));
             }
             contexts.extend(runs);
         }
@@ -238,15 +243,20 @@ enum Gate {
     Pass,
     /// Refuse: these checks finished red.
     Fail(Vec<String>),
+    /// These checks were cancelled and none failed. A newer commit superseding them says nothing about this one.
+    Cancelled(Vec<String>),
     /// Look again: these checks or workflows are still going. Empty while a young commit has no checks yet.
     Wait(Vec<String>),
 }
 
 fn gate(look: &Look) -> Gate {
-    let named = |ci: Ci| look.checks.iter().filter(|(_, c)| *c == ci).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+    let named = |ci: Ci| look.checks.iter().filter(|(_, c, _)| *c == ci).map(|(name, _, _)| name.clone()).collect::<Vec<_>>();
     let failed = named(Ci::Fail);
-    if !failed.is_empty() {
+    if look.checks.iter().any(|(_, ci, cancelled)| *ci == Ci::Fail && !cancelled) {
         return Gate::Fail(failed);
+    }
+    if !failed.is_empty() {
+        return Gate::Cancelled(failed);
     }
     let running = named(Ci::Running);
     if !running.is_empty() {
@@ -261,14 +271,26 @@ fn gate(look: &Look) -> Gate {
     Gate::Pass
 }
 
-/// Returns once `sha`'s checks have passed, or why nothing may be released.
-async fn wait_for_checks(repo: &str, branch: &str, sha: &str, deadline: Instant, note: &(dyn Fn(String) + Sync)) -> Result<(), String> {
-    let short = &sha[..7];
+/// Returns the commit whose checks passed: `sha`, or a newer head of `branch` when one cancelled `sha`'s checks.
+/// Otherwise says why nothing may be released.
+async fn wait_for_checks(repo: &str, branch: &str, mut sha: String, deadline: Instant, note: &(dyn Fn(String) + Sync)) -> Result<String, String> {
     loop {
-        let look = read_checks(repo, sha).await;
+        let short = sha[..7].to_string();
+        let look = read_checks(repo, &sha).await;
         let waiting = match look.as_ref().map(gate) {
-            Ok(Gate::Pass) => return Ok(()),
+            Ok(Gate::Pass) => return Ok(sha),
             Ok(Gate::Fail(names)) => return Err(format!("{branch}'s checks failed on {short}: {}. Nothing was released", names.join(", "))),
+            // A deploy pipeline that cancels a superseded commit's build leaves that commit unchecked, so the
+            // release moves on to the commit that superseded it and waits for that one's checks instead.
+            Ok(Gate::Cancelled(names)) => {
+                let now = head(repo, branch).await?;
+                if now == sha {
+                    return Err(format!("{branch}'s checks were cancelled on {short}: {}. Nothing was released", names.join(", ")));
+                }
+                let moved = format!("A newer commit on {branch} cancelled checks on {short}. Waiting for {}'s checks", &now[..7]);
+                sha = now;
+                moved
+            }
             Ok(Gate::Wait(names)) if names.is_empty() => format!("Waiting for {branch}'s checks on {short} to start"),
             Ok(Gate::Wait(names)) => format!("Waiting for {branch}'s checks on {short}, {} running", names.len()),
             // One look GitHub did not answer decides nothing, like a check still running.
@@ -426,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_check_that_finished_red_refuses_the_release_and_is_named() {
-        for conclusion in ["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"] {
+        for conclusion in ["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"] {
             let ci = workflow("CI", "push", "COMPLETED", vec![done("Tests + typecheck", conclusion), done("Browser smoke", "SUCCESS")]);
             assert_eq!(gate_after(4, &[page(vec![], vec![ci])]), Gate::Fail(names(&["Tests + typecheck"])), "{conclusion}");
         }
@@ -480,6 +502,45 @@ mod tests {
         let by_hand = workflow("Manual Release", "workflow_dispatch", "COMPLETED", vec![done("release", "FAILURE")]);
         let silent = app("Sentry", "QUEUED", vec![]);
         assert_eq!(gate_after(20, &[page(vec![], vec![ci, watchdog, watching, by_hand, silent])]), Gate::Pass);
+    }
+
+    #[test]
+    fn a_cancelled_check_is_told_apart_from_a_failed_one() {
+        let deploy = |conclusion: &str| app("Google Cloud Build", "COMPLETED", vec![done("cloud-run-instagram-dm-crm (bi-lenus-prod)", conclusion)]);
+        let ci = workflow("CI", "push", "COMPLETED", vec![done("Tests + typecheck", "SUCCESS")]);
+        assert_eq!(gate_after(5, &[page(vec![], vec![ci.clone(), deploy("CANCELLED")])]), Gate::Cancelled(names(&["cloud-run-instagram-dm-crm (bi-lenus-prod)"])));
+        let red = workflow("CI", "push", "COMPLETED", vec![done("Tests + typecheck", "FAILURE")]);
+        assert_eq!(gate_after(5, &[page(vec![], vec![red, deploy("CANCELLED")])]), Gate::Fail(names(&["Tests + typecheck", "cloud-run-instagram-dm-crm (bi-lenus-prod)"])));
+        assert_eq!(gate_after(5, &[page(vec![], vec![ci, deploy("SUCCESS")])]), Gate::Pass);
+    }
+
+    #[test]
+    fn a_workflow_that_failed_before_any_job_started_refuses_the_release() {
+        let suite = |status: &str, conclusion: &str| {
+            let mut s = workflow("CI", "push", status, vec![]);
+            s["conclusion"] = json!(conclusion);
+            s["updatedAt"] = json!("2026-12-08T09:58:00Z");
+            s
+        };
+        let security = workflow("Security", "push", "COMPLETED", vec![done("Secret detection", "SUCCESS")]);
+        assert_eq!(gate_after(5, &[page(vec![], vec![suite("COMPLETED", "STARTUP_FAILURE"), security.clone()])]), Gate::Fail(names(&["CI"])));
+        assert_eq!(gate_after(5, &[page(vec![], vec![suite("COMPLETED", "FAILURE"), security.clone()])]), Gate::Fail(names(&["CI"])));
+        assert_eq!(gate_after(5, &[page(vec![], vec![suite("COMPLETED", "CANCELLED"), security.clone()])]), Gate::Cancelled(names(&["CI"])));
+        assert_eq!(gate_after(5, &[page(vec![], vec![suite("COMPLETED", "SUCCESS"), security.clone()])]), Gate::Pass);
+        // A suite that has checks is decided by them, so its own conclusion never names it twice.
+        let mut red = workflow("CI", "push", "COMPLETED", vec![done("Tests + typecheck", "FAILURE")]);
+        red["conclusion"] = json!("FAILURE");
+        assert_eq!(gate_after(5, &[page(vec![], vec![red, security])]), Gate::Fail(names(&["Tests + typecheck"])));
+    }
+
+    #[test]
+    fn only_workflows_a_push_started_decide_a_release() {
+        let ci = workflow("CI", "push", "COMPLETED", vec![done("Tests + typecheck", "SUCCESS")]);
+        // Another PR's bot run attaches to the branch head too; it says nothing about this commit.
+        let steward = workflow("PR Steward", "workflow_run", "COMPLETED", vec![done("report", "FAILURE")]);
+        let commenting = workflow("Claude", "issue_comment", "IN_PROGRESS", vec![run("claude", "IN_PROGRESS", None, "2026-12-08T10:01:00Z")]);
+        let status = workflow("On status", "status", "QUEUED", vec![]);
+        assert_eq!(gate_after(5, &[page(vec![], vec![ci, steward, commenting, status])]), Gate::Pass);
     }
 
     #[test]
