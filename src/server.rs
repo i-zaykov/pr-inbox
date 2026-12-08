@@ -330,17 +330,23 @@ struct ReleaseReq {
     repo: String,
 }
 
-/// Cuts a release of one repo. It runs to the end even when the page goes away, so a release is never
-/// left half made. The repo need not have an open PR: the page releases right after merging the last one.
+/// Starts a release of one repo and answers at once; the page follows it with GET. The repo need not have an
+/// open PR: the page releases right after merging the last one.
 async fn release_repo(State(app): State<Shared>, Json(req): Json<ReleaseReq>) -> Response {
     if !release::is_repo(&req.repo) {
         return err(StatusCode::BAD_REQUEST, "Not a repository name");
     }
-    let releases = app.releases.clone();
-    match tokio::spawn(async move { releases.release(&req.repo).await }).await {
-        Ok(Ok(done)) => Json(done).into_response(),
-        Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),
-        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Releasing crashed"),
+    match app.releases.start(&req.repo) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
+/// Where the latest release of one repo stands: running and what it waits for, done, or failed and why.
+async fn release_status(State(app): State<Shared>, Query(req): Query<ReleaseReq>) -> Response {
+    match app.releases.status(&req.repo) {
+        Some(status) => Json(status).into_response(),
+        None => err(StatusCode::NOT_FOUND, "No release of this repo has run since PR Inbox started"),
     }
 }
 
@@ -552,7 +558,7 @@ pub fn router(store: Arc<Store>, prs: Arc<Cache>, overnight: Arc<overnight::Batc
         .route("/api/pr-checkout", post(pr_checkout))
         .route("/img/{*path}", get(repo_image))
         .route("/api/releases", get(release_plans))
-        .route("/api/release", post(release_repo))
+        .route("/api/release", get(release_status).post(release_repo))
         .route("/api/login/{tool}", post(login))
         .route("/api/open", post(open_url))
         .layer(middleware::from_fn_with_state(app.clone(), guard))

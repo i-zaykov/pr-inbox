@@ -180,6 +180,7 @@ button.state:hover { color: var(--bright); }
 .notice-text { flex: 1 1 320px; }
 /* A standing status line rather than a warning. */
 .notice-box.quiet { border-color: var(--line-strong); background: var(--panel); }
+.releases { display: grid; gap: 8px; }
 .limit { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--sub); }
 .select { height: 28px; padding: 0 6px; font: inherit; font-size: 12px; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; }
 .select:disabled { opacity: .45; }
@@ -525,6 +526,7 @@ h1, h2, .detail-title, .hero-line { text-wrap: balance; }
 </header>
 <div id="notice"></div>
 <div id="overnight"></div>
+<div id="releases"></div>
 <div id="auto"></div>
 <main class="wrap board" id="board"></main>
 <aside class="detail" id="detail" hidden aria-label="Pull request"></aside>
@@ -655,7 +657,8 @@ const S = {
   data: null, runs: [], health: null, overnight: null, overnightBusy: false, loading: false, error: null,
   // The automatic Thermo & approve's status from /api/auto-review, and whether a settings change is on its way.
   auto: null, autoBusy: false,
-  // How each of your repos releases (from /api/releases), why one could not be checked, and releases in flight.
+  // How each of your repos releases (from /api/releases), why one could not be checked, and each release in
+  // flight ({ note }: what it waits for) or stopped ({ error }) until you dismiss it.
   plans: {}, planErrors: {}, releasing: {},
   group: recall('group') === 'repo' ? 'repo' : 'lane', show: recall('show') === 'needs' ? 'needs' : 'all', sorts: {}, lane: 'all', summaryOpen: false, menu: null, dialog: null, openRun: null, logOpen: {}, fullLog: {}, prompts: {}, flash: null,
   // The PRs whose runs show as cards under the row instead of the newest one on a line.
@@ -1004,7 +1007,7 @@ function review(pr) {
 // What Merge & release does on a PR of `repo`, for the button's tooltip.
 function shipTip(repo) {
   const p = S.plans[repo]
-  return p?.method === 'tag' ? `Squash-merge, then release ${p.next} from ${p.branch}` : `Squash-merge, then run ${repoName(repo)}'s release workflow`
+  return p?.method === 'tag' ? `Squash-merge, then release ${p.next} from ${p.branch} once its checks pass` : `Squash-merge, then run ${repoName(repo)}'s release workflow once the checks on ${p?.branch || 'its default branch'} pass`
 }
 
 // A PR's buttons: its lane's next step, the extras, and the menu of everything else. `menuKey` tells the row's
@@ -1231,7 +1234,7 @@ function repoBuckets() {
 }
 
 function repoActions(repo) {
-  if (S.releasing[repo]) return '<span class="state"><span class="spin"></span>Releasing</span>'
+  if (S.releasing[repo]?.note) return `<span class="state" title="${esc(S.releasing[repo].note)}"><span class="spin"></span>Releasing</span>`
   const merge = mergeable(repo)
   const ship = shippable(repo)
   const p = S.plans[repo]
@@ -1239,7 +1242,7 @@ function repoActions(repo) {
   const out = merge.length > 1 ? [`<button class="btn btn-sm" data-act="merge-repo" ${repoAttr}>Merge ${merge.length}</button>`] : []
   if (ship.length) out.push(`<button class="btn btn-sm btn-primary" data-act="ship-open" ${repoAttr}>${icon('rocket', 14)}Merge &amp; release ${ship.length}</button>`)
   else if (releasable(repo) && p.unreleased > 0) {
-    const tip = `Releases the ${plural(p.unreleased, 'commit')} already on ${p.branch}. It merges nothing: open PRs join once they are Ready to merge.`
+    const tip = `Releases the ${plural(p.unreleased, 'commit')} already on ${p.branch} once its checks pass. It merges nothing: open PRs join once they are Ready to merge.`
     out.push(`<button class="btn btn-sm btn-ghost" data-act="release-open" ${repoAttr} title="${esc(tip)}">${icon('rocket', 14)}Release${p.next ? ' ' + esc(p.next) : ''}</button>`)
   }
   return out.join('')
@@ -1863,7 +1866,7 @@ function drawDialog() {
     // A plain release names its repo; ticks you cleared in the dialog leave nothing to do.
     const title = !merges ? (d.repo ? `Release ${repoName(d.repo)}${S.plans[d.repo]?.next ? ' ' + S.plans[d.repo].next : ''}?` : 'Nothing ticked to merge')
       : merges === 1 ? `${word}${andRelease} ${short(prs[0] || forced[0])}?` : `${word} ${merges}${releasing.length ? ` and release ${plural(releasing.length, 'repo')}` : ''}?`
-    const how = !merges ? '' : `<p style="margin:0">Squash-merges each PR, pinned to the commit shown here. ${d.release ? 'A repo releases after its merges, and only when at least one of them went through.' : 'Nothing is released.'}</p>`
+    const how = !merges ? '' : `<p style="margin:0">Squash-merges each PR, pinned to the commit shown here. ${d.release ? 'A repo releases after its merges, only when at least one of them went through, and only once its checks pass on the merged commit. A failed check releases nothing.' : 'Nothing is released.'}</p>`
     const untested = forced.filter(pr => pr.ci !== 'pass').map(pr => '#' + pr.number)
     const warn = forced.length ? `<p class="admin-warn"><b>Admin merge skips branch protection</b> for ${forced.map(pr => `#${pr.number} (${esc(blockers(pr))})`).join(', ')}.${untested.length ? ` ${untested.join(', ')} ${untested.length === 1 ? 'reaches' : 'reach'} the base without passing checks.` : ''} GitHub still refuses in a repo that enforces its rules for admins.</p>` : ''
     const go = checking ? 'Checking releases…' : `${forced.length ? 'Admin merge' : merges || !d.repo ? 'Merge' : 'Release'}${merges && releasing.length ? ' &amp; release' : ''}`
@@ -1889,10 +1892,11 @@ function shipNote(repo, merging) {
   if (!p) return S.planErrors[repo] ? `Could not check how it releases (${esc(S.planErrors[repo])}), so it only merges.` : 'Checking how it releases…'
   if (p.method === 'none') return 'This repo has no releases yet, so it only merges.'
   const branch = `<code>${esc(p.branch)}</code>`
-  const step = p.method === 'tag' ? `creates release <b>${esc(p.next || '?')}</b> on ${branch} with GitHub's generated notes` : `runs the repo's <code>release.yml</code> workflow on ${branch}, which picks the version`
+  const step = p.method === 'tag' ? `creates release <b>${esc(p.next || '?')}</b> on that commit with GitHub's generated notes` : `runs the repo's <code>release.yml</code> workflow on ${branch}, which picks the version`
   const since = p.unreleased ? `${plural(p.unreleased, 'commit')} on ${branch} since ${esc(p.latest)}` : ''
-  if (merging) return `Then PR Inbox ${step}.${since ? ` The release also takes the ${since}, not released yet.` : ''}`
-  return since ? `PR Inbox ${step}, for the ${since}.` : `Nothing new on ${branch} since ${esc(p.latest)}.`
+  const gate = `the checks on ${branch} pass for the ${merging ? 'merged' : 'latest'} commit`
+  if (merging) return `Then, once ${gate}, PR Inbox ${step}.${since ? ` The release also takes the ${since}, not released yet.` : ''}`
+  return since ? `Once ${gate}, PR Inbox ${step}, for the ${since}. A failed check releases nothing.` : `Nothing new on ${branch} since ${esc(p.latest)}.`
 }
 
 // The repo's open PRs that stay out of this release, and why, so a release never looks like it merges them.
@@ -2024,6 +2028,7 @@ async function loadPlans() {
     if (seq !== plansSeq) return
     S.plans = r.plans
     S.planErrors = r.errors
+    for (const [repo, note] of Object.entries(r.releasing || {})) if (!S.releasing[repo]?.note) releaseRepo(repo, note)
     renderBoard()
     if (S.dialog?.type === 'ship') renderDialog()
   } catch {}
@@ -2315,18 +2320,47 @@ async function runBulk() {
   }
 }
 
-// Releases one repo the way it releases, after a merge or on its own.
-async function releaseRepo(repo) {
-  S.releasing[repo] = true
+// Releases one repo the way it releases, after a merge or on its own. `note`: the server already runs this
+// release (the page reloaded while it waited), so it is followed and not started again.
+async function releaseRepo(repo, note = null) {
+  S.releasing[repo] = { note: note || 'Releasing' }
+  renderReleases()
   renderBoard()
   try {
-    const r = await api('/api/release', { repo })
+    if (!note) await api('/api/release', { repo })
+    const r = await followRelease(repo)
+    delete S.releasing[repo]
     toast(r.message, false, r.link)
-  } catch (e) { toast(`Releasing ${repoName(repo)} failed: ${e.message}`, true) }
-  delete S.releasing[repo]
+  } catch (e) {
+    S.releasing[repo] = { error: e.message }
+    toast(`Releasing ${repoName(repo)} failed: ${e.message}`, true)
+  }
   delete S.plans[repo]
+  renderReleases()
   renderBoard()
   loadPlans()
+}
+
+// The server waits for the repo's checks before it releases, which can take many minutes, so the page asks
+// how it is going instead of holding one request open that long. Ends with the release, or throws why not.
+async function followRelease(repo) {
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, 2000))
+    const s = await api(`/api/release?repo=${encodeURIComponent(repo)}`)
+    if (s.state === 'done') return s
+    if (s.state === 'failed') throw new Error(s.error)
+    if (S.releasing[repo]?.note !== s.note) { S.releasing[repo] = { note: s.note }; renderReleases() }
+  }
+}
+
+// Releases waiting for checks, and the ones that stopped until you dismiss them: a release can wait long after
+// its toast is gone.
+function renderReleases() {
+  const line = ([repo, r]) => r.error
+    ? `<div class="notice-box" role="status">${icon('alert')}<div class="notice-text"><strong>${esc(repoName(repo))} was not released</strong> <span class="sub">${esc(r.error)}</span></div><button class="btn btn-sm btn-ghost" data-act="release-dismiss" data-repo="${esc(repo)}">Dismiss</button></div>`
+    : `<div class="notice-box quiet" role="status"><span class="spin"></span><div class="notice-text"><strong>Releasing ${esc(repoName(repo))}</strong> <span class="sub">${esc(r.note)}</span></div></div>`
+  const lines = Object.entries(S.releasing).map(line)
+  $('#releases').innerHTML = lines.length ? `<div class="wrap notice releases">${lines.join('')}</div>` : ''
 }
 
 // Merge & release: per repo, merge its PRs one at a time, then release it once if any of them merged.
@@ -2339,13 +2373,16 @@ async function ship(d) {
     S.busy[keyOf(pr)] = 'Waiting'
     S.picked.delete(keyOf(pr))
   }
+  const releases = []
   for (const repo of repos) {
     const normal = prs.filter(pr => pr.repo === repo)
     const admin = forced.filter(pr => pr.repo === repo)
     const merged = [...(normal.length ? await ghEach('merge', normal) : []), ...(admin.length ? await ghEach('admin', admin) : [])]
     if (normal.length + admin.length && !merged.length) continue
-    if (d.release && releasable(repo)) await releaseRepo(repo)
+    // A release can wait many minutes for its checks; the next repo's merges do not wait with it.
+    if (d.release && releasable(repo)) releases.push(releaseRepo(repo))
   }
+  await Promise.all(releases)
 }
 
 function openShip(keys, { repo = null, admin = [], offer = null, release = true } = {}) {
@@ -2526,6 +2563,7 @@ const ACTIONS = {
   'merge-repo': ({ el }) => openDialog({ type: 'bulk', lane: 'ready', keys: mergeable(el.dataset.repo).map(keyOf) }),
   'ship-open': ({ el }) => openShip(shippable(el.dataset.repo).map(keyOf)),
   'release-open': ({ el }) => openShip([], { repo: el.dataset.repo }),
+  'release-dismiss': ({ el }) => { delete S.releasing[el.dataset.repo]; renderReleases() },
   pick: ({ el, k }) => { if (el.checked) S.picked.add(k); else S.picked.delete(k); renderBoard() },
   'pick-all': ({ el }) => {
     for (const k of JSON.parse(el.dataset.keys)) if (el.checked) S.picked.add(k); else S.picked.delete(k)
