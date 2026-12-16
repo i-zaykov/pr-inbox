@@ -629,6 +629,9 @@ impl Run {
                 .args(&args)
                 .current_dir(&cwd)
                 .envs(GIT_ENV)
+                // A run's sessions share one checkout-lock owner (~/.claude/hooks/checkout-lock.sh), so the
+                // repair session can commit where the run's first session already ran git.
+                .env("CLAUDE_CHECKOUT_OWNER", format!("pr-inbox-run-{}", self.id))
                 .stdin(Stdio::null())
                 .stdout(out)
                 .stderr(err)
