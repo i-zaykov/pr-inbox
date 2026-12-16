@@ -92,6 +92,16 @@ pub struct Check {
     pub cancelled: bool,
 }
 
+/// The `thermo-nuclear-review` commit status on a PR's head, as the review skill posted it.
+#[derive(Clone, Serialize, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewStatus {
+    /// GitHub's SUCCESS, FAILURE, ERROR or PENDING.
+    pub state: String,
+    pub description: String,
+    pub posted_at: String,
+}
+
 #[derive(Clone, Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Pr {
@@ -163,6 +173,8 @@ pub struct Pr {
     /// When a person other than the author last reviewed or commented on it; bots do not count. Empty when
     /// nobody has.
     pub feedback_at: String,
+    /// The head commit's `thermo-nuclear-review` status, which branch protection merges on; None when it has none.
+    pub review_status: Option<ReviewStatus>,
 }
 
 impl Pr {
@@ -346,6 +358,15 @@ pub(crate) fn check_states(contexts: &[Value]) -> Vec<(String, Ci, bool)> {
     latest_checks(contexts).into_iter().map(|c| (c.name.to_string(), c.ci, c.cancelled)).collect()
 }
 
+/// The newest `thermo-nuclear-review` status among the head commit's contexts.
+fn review_status(contexts: &[Value]) -> Option<ReviewStatus> {
+    contexts
+        .iter()
+        .filter(|c| c["__typename"] == "StatusContext" && c["context"] == crate::review_flow::HANDOFF_CONTEXT)
+        .max_by(|a, b| a["createdAt"].as_str().unwrap_or("").cmp(b["createdAt"].as_str().unwrap_or("")))
+        .map(|c| ReviewStatus { state: text(c, "/state"), description: text(c, "/description"), posted_at: text(c, "/createdAt") })
+}
+
 /// Adapts one GraphQL PullRequest node to the `Pr` contract.
 fn to_pr(n: &Value) -> Pr {
     let rollup = n.pointer("/commits/nodes/0/commit/statusCheckRollup").unwrap_or(&Value::Null);
@@ -408,6 +429,7 @@ fn to_pr(n: &Value) -> Pr {
         asked_at: String::new(),
         team_asked_at: String::new(),
         feedback_at: feedback_at(n),
+        review_status: review_status(&contexts),
     };
     for r in nodes("/latestOpinionatedReviews/nodes").iter().filter(|r| r["state"] == "CHANGES_REQUESTED") {
         pr.changes_by.push(r.pointer("/author/login").and_then(Value::as_str).unwrap_or("ghost").to_string());
@@ -878,6 +900,15 @@ mod tests {
         assert_eq!(pr_with(vec![build.clone(), review("PENDING", "Needs a human: widens who can read the table")], "PENDING").ci, Ci::Pass);
         assert_eq!(pr_with(vec![build.clone(), review("PENDING", "Review in progress")], "PENDING").ci, Ci::Running);
         assert_eq!(pr_with(vec![build, review("FAILURE", "Fail: missing test")], "FAILURE").ci, Ci::Fail);
+    }
+
+    #[test]
+    fn the_newest_review_status_on_the_head_is_kept() {
+        let status = |state: &str, at: &str| json!({ "__typename": "StatusContext", "context": "thermo-nuclear-review", "state": state, "description": state, "createdAt": at });
+        let other = json!({ "__typename": "StatusContext", "context": "deploy", "state": "SUCCESS", "description": "", "createdAt": "2026-01-03T00:00:00Z" });
+        let pr = pr_with(vec![status("FAILURE", "2026-01-01T00:00:00Z"), status("SUCCESS", "2026-01-02T00:00:00Z"), other.clone()], "SUCCESS");
+        assert_eq!(pr.review_status, Some(ReviewStatus { state: "SUCCESS".into(), description: "SUCCESS".into(), posted_at: "2026-01-02T00:00:00Z".into() }));
+        assert_eq!(pr_with(vec![other], "SUCCESS").review_status, None);
     }
 
     #[test]

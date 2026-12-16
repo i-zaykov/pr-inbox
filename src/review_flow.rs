@@ -303,7 +303,7 @@ pub const CHECKS_POLL: Duration = Duration::from_secs(30);
 // Wire contract with the thermo-nuclear review skill in bi-dbt and cloudrun-monorepo, the same one their
 // PR feed reads: this status, pending with this prefix, waits on a reviewer and not on CI. Counting it
 // as a running check would keep the reviewer it waits for from ever publishing an approval.
-const HANDOFF_CONTEXT: &str = "thermo-nuclear-review";
+pub(crate) const HANDOFF_CONTEXT: &str = "thermo-nuclear-review";
 const HANDOFF_PREFIX: &str = "Needs a human:";
 
 pub(crate) fn is_handoff(name: &str, state: &str, description: Option<&str>) -> bool {

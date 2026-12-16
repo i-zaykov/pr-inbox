@@ -569,8 +569,8 @@ const VERBS = {
   // One run: resolve the conflicts and push, then the thermo-nuclear review of the result.
   resolve: { menu: 'Resolve conflicts, then review', run: 'resolve', writes: true, mine: true, when: pr => pr.mergeable === 'CONFLICTING' },
   review: { menu: 'Review with Claude', run: 'review' },
-  // Offered until the PR's current commit has passed the review; a new commit makes it outdated and offers it again.
-  thermo: { menu: 'Thermo review, fix & push', run: 'thermo', writes: true, mine: true, when: pr => review(pr).state !== 'pass' },
+  // Offered until the PR's current commit has passed the review, including a pass that waits on a person.
+  thermo: { menu: 'Thermo review, fix & push', run: 'thermo', writes: true, mine: true, when: pr => !passed(pr) },
   relevance: { menu: 'Still relevant? Close or rescue', run: 'relevance', writes: true, mine: true, confirm: {
     title: pr => `Is ${short(pr)} still relevant?`,
     body: pr => `<p style="margin:0">Claude works out what <b>${esc(pr.title)}</b> was for and checks it against today's <code>${esc(pr.base)}</code>.</p>
@@ -989,20 +989,24 @@ function tags(pr, lane, byRepo) {
   // A thermo-nuclear review shows once one is recorded; the runs strip says when one failed to run.
   if (!lane.theirs) {
     const { state, tip } = review(pr)
-    if (state !== 'none') tag(...{ outdated: ['Review outdated', 'tag-mute'], pass: ['✓ Review passed', 'tag-ok'], fail: ['✕ Review failed', 'tag-bad'] }[state], tip)
+    const look = { pass: ['✓ Review passed', 'tag-ok'], fail: ['✕ Review failed', 'tag-bad'], handoff: ['Needs a human', 'tag-warn'] }[state]
+    if (look) tag(...look, tip)
   }
   return out.join('')
 }
 
-// The thermo-nuclear review's standing comes with the PR list: the server finds the review of the PR's
-// head commit, or of its branch or PR Inbox's own pr-inbox/<number> branch. An unchanged reviewed diff
-// can retain its verdict after a rebase once CI passes.
+// The thermo-nuclear review's standing comes with the PR list. The server reads the head commit's
+// thermo-nuclear-review status, which branch protection merges on, and otherwise PR Inbox's own record of
+// a review of the head (an unchanged reviewed diff keeps its verdict after a rebase once CI passes).
+// A head nobody has reviewed yet shows no tag.
 function review(pr) {
   const t = S.data?.thermo?.[pr.url]
-  if (!t) return { state: 'none', tip: 'No thermo-nuclear review recorded for this branch' }
-  const tip = `${t.summary ? t.summary + ' · ' : ''}reviewed ${t.sha.slice(0, 7)} ${ago(t.at)}`
-  return { state: t.state, tip: t.state === 'outdated' ? tip + '; the current changes need review' : tip + (t.sha !== pr.headSha ? '; reviewed diff unchanged, current CI passing' : '') }
+  if (!t) return { state: 'none', tip: '' }
+  const said = t.summary ? t.summary + ' · ' : ''
+  if (t.posted) return { state: t.state, tip: `${said}thermo-nuclear-review status on ${t.sha.slice(0, 7)} ${ago(Date.parse(t.posted))}` }
+  return { state: t.state, tip: `${said}reviewed ${t.sha.slice(0, 7)} ${ago(t.at)}` + (t.sha !== pr.headSha ? '; reviewed diff unchanged, current CI passing' : '') }
 }
+const passed = pr => ['pass', 'handoff'].includes(review(pr).state)
 
 // What Merge & release does on a PR of `repo`, for the button's tooltip.
 function shipTip(repo) {

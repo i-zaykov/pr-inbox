@@ -1,5 +1,7 @@
 // The thermo-nuclear review ledger. A verdict follows an unchanged PR patch across a rebase once the
 // new head's checks pass. Changed patches and missing Git evidence keep the old verdict outdated.
+// The page prefers the head commit's `thermo-nuclear-review` status, which branch protection merges on,
+// and hides an outdated ledger verdict: a new head has simply not been reviewed yet.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -99,6 +101,8 @@ enum ThermoState {
     Pass,
     Fail,
     Outdated,
+    /// The review passed but left its status pending with "Needs a human:" until someone else approves.
+    Handoff,
 }
 
 /// A PR's thermo-nuclear review as the page shows it.
@@ -108,12 +112,29 @@ pub struct Standing {
     sha: String,
     summary: String,
     at: u64,
+    /// When GitHub got the status this standing comes from; empty for a verdict from the ledger.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    posted: String,
 }
 
 impl Standing {
+    /// The review passed, including one that now waits on a person's approval.
     pub fn passed(&self) -> bool {
-        self.state == ThermoState::Pass
+        matches!(self.state, ThermoState::Pass | ThermoState::Handoff)
     }
+}
+
+/// The head's `thermo-nuclear-review` status as a standing. A status belongs to one commit, so it is always
+/// current. A pending status that is not a handoff means a review is still running and gives no verdict.
+fn from_status(pr: &Pr) -> Option<Standing> {
+    let s = pr.review_status.as_ref()?;
+    let state = match s.state.as_str() {
+        "SUCCESS" => ThermoState::Pass,
+        "FAILURE" | "ERROR" => ThermoState::Fail,
+        state if review_flow::is_handoff(review_flow::HANDOFF_CONTEXT, state, Some(&s.description)) => ThermoState::Handoff,
+        _ => return None,
+    };
+    Some(Standing { state, sha: pr.head_sha.clone(), summary: s.description.clone(), at: 0, posted: s.posted_at.clone() })
 }
 
 /// A shared commit or branch never transfers a scoped review to another PR. Always use the newest
@@ -143,7 +164,7 @@ fn standing(r: &Review, pr: &Pr, same_patch: bool) -> Standing {
         Verdict::Pass => ThermoState::Pass,
         Verdict::Fail => ThermoState::Fail,
     };
-    Standing { state, sha: r.sha.clone(), summary: r.summary.clone(), at: r.at }
+    Standing { state, sha: r.sha.clone(), summary: r.summary.clone(), at: r.at, posted: String::new() }
 }
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(8);
@@ -151,8 +172,13 @@ const PROOF_TIMEOUT: Duration = Duration::from_secs(8);
 /// Check different PRs concurrently, with at most four Git comparisons in flight. Every proof,
 /// including waiting for a slot, has a deadline so an unavailable remote cannot hang the inbox.
 pub async fn standings(ledger: &Ledger, prs: &[Pr]) -> HashMap<String, Standing> {
+    let mut result = HashMap::new();
     let mut pending = tokio::task::JoinSet::new();
     for pr in prs {
+        if let Some(standing) = from_status(pr) {
+            result.insert(pr.url.clone(), standing);
+            continue;
+        }
         let Some(review) = review_for(ledger, pr).cloned() else { continue };
         let pr = pr.clone();
         pending.spawn(async move {
@@ -161,10 +187,11 @@ pub async fn standings(ledger: &Ledger, prs: &[Pr]) -> HashMap<String, Standing>
             (pr.url.clone(), standing(&review, &pr, same_patch))
         });
     }
-    let mut result = HashMap::new();
     while let Some(next) = pending.join_next().await {
         if let Ok((url, standing)) = next {
-            result.insert(url, standing);
+            if standing.state != ThermoState::Outdated {
+                result.insert(url, standing);
+            }
         }
     }
     result
@@ -631,6 +658,33 @@ mod tests {
         assert_eq!(standing(review_for(&ledger, &pr()).unwrap(), &pr(), false).state, ThermoState::Fail);
         assert!(review_for(&ledger, &Pr { number: 8, ..pr() }).is_none());
         assert!(review_for(&ledger, &Pr { repo: "another/repo".into(), ..pr() }).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_github_status_on_the_head_decides_and_an_outdated_ledger_verdict_is_hidden() {
+        use crate::github::ReviewStatus;
+        let status = |state: &str, description: &str| Pr {
+            review_status: Some(ReviewStatus { state: state.into(), description: description.into(), posted_at: "2026-11-27T09:00:00Z".into() }),
+            ..pr()
+        };
+        let of = |pr: &Pr| from_status(pr).map(|s| s.state);
+        assert_eq!(of(&status("SUCCESS", "Pass")), Some(ThermoState::Pass));
+        assert_eq!(of(&status("FAILURE", "Fail: missing test")), Some(ThermoState::Fail));
+        assert_eq!(of(&status("ERROR", "")), Some(ThermoState::Fail));
+        assert_eq!(of(&status("PENDING", "Needs a human: widens who can read the table")), Some(ThermoState::Handoff));
+        assert!(from_status(&status("PENDING", "Needs a human: x")).unwrap().passed());
+        // A review still running gives no verdict, and neither does a head without the status.
+        assert_eq!(of(&status("PENDING", "Review in progress")), None);
+        assert_eq!(of(&pr()), None);
+
+        // A failing ledger verdict on an older head: the page used to call it outdated, now shows nothing.
+        let (key, old) = review("feat", 'a', Verdict::Fail);
+        let ledger: Ledger = [(key, old)].into_iter().collect();
+        assert!(standings(&ledger, &[pr()]).await.is_empty());
+        // The head's status wins over the ledger.
+        let passed = status("SUCCESS", "Pass");
+        let page = serde_json::to_value(&standings(&ledger, std::slice::from_ref(&passed)).await[&passed.url]).unwrap();
+        assert_eq!(page, serde_json::json!({ "state": "pass", "sha": "b".repeat(40), "summary": "Pass", "at": 0, "posted": "2026-11-27T09:00:00Z" }));
     }
 
     #[test]
