@@ -34,7 +34,16 @@ const LOG_RETENTION_MS: u64 = 7 * 86_400_000;
 const CONTINUE: &str = "Continue where you left off.";
 const WAITING: &str = "Waiting for the other Claude run on this PR or checkout to finish.";
 const NIGHT_LIMIT: &str = "Waiting for a review batch slot. At most two writing runs run at once.";
-const SIGN_IN: &str = "The Claude CLI is not signed in. Use \"Sign in to Claude\" at the top of the page, then press Retry.";
+/// `~/.claude/hooks/checkout-lock.sh` lets one Claude session at a time change a checkout and locks every other
+/// session out for 20 minutes. Each run here is its own session, so without a shared owner a repair could not
+/// commit after its review stage, and a Rebase waited out the previous run. Runs on one checkout share this
+/// owner; this server already queues them so only one writes at a time, and T3 or terminal sessions stay locked out.
+const CHECKOUT_OWNER_VAR: &str = "CLAUDE_CHECKOUT_OWNER";
+
+fn checkout_owner(cwd: &str) -> String {
+    format!("pr-inbox:{cwd}")
+}
+const SIGN_IN: &str ="The Claude CLI is not signed in. Use \"Sign in to Claude\" at the top of the page, then press Retry.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -629,6 +638,7 @@ impl Run {
                 .args(&args)
                 .current_dir(&cwd)
                 .envs(GIT_ENV)
+                .env(CHECKOUT_OWNER_VAR, checkout_owner(&self.cwd))
                 .stdin(Stdio::null())
                 .stdout(out)
                 .stderr(err)
@@ -1312,6 +1322,12 @@ mod tests {
 
     fn run() -> Run {
         Run { id: "r1".into(), status: Status::Running, ..Default::default() }
+    }
+
+    #[test]
+    fn runs_on_one_checkout_share_a_lock_owner() {
+        assert_eq!(checkout_owner("/w/pr-inbox-593"), checkout_owner("/w/pr-inbox-593"));
+        assert_ne!(checkout_owner("/w/pr-inbox-593"), checkout_owner("/w/pr-inbox-594"));
     }
 
     #[test]
